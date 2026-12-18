@@ -43,6 +43,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -50,6 +51,8 @@ import requests
 
 
 API_URL = "https://meoo.com/api/mc/entitlement/init"
+POINTS_INFO_PATH = "/api/mc/pontos/user/info"
+REDEEM_EXECUTE_PATH = "/api/mc/v1/redeem/execute"
 ORIGIN = "https://meoo.com"
 REFERER = ORIGIN + "/"
 REQUEST_TIMEOUT = 20
@@ -158,6 +161,80 @@ def load_accounts(env: Optional[Mapping[str, str]] = None) -> list[dict[str, str
     if single:
         return [{"note": "默认账号", "cookie": single}]
     raise ConfigError("未配置 MEOO_COOKIES 或 MEOO_COOKIE")
+
+
+def _post_meoo(session, path, cookie, body=None):
+    """POST 到 meoo.com 的同源接口（不跟随重定向）。"""
+    return session.post(
+        ORIGIN + path,
+        headers={"Cookie": cookie, "Content-Type": "application/json"},
+        json=body if body is not None else {},
+        timeout=REQUEST_TIMEOUT,
+        allow_redirects=False,
+    )
+
+
+def _points_balance_of(payload):
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    candidates = [
+        ((data.get("userPointInfo") or {}).get("account") or {}).get("availableBalance")
+        if isinstance(data.get("userPointInfo"), dict)
+        else None,
+        data.get("availableBalance"),
+        data.get("balance"),
+        data.get("points"),
+    ]
+    for value in candidates:
+        number = _optional_number(value)
+        if number is not None:
+            return number
+    return None
+
+
+def _read_points_balance(session, cookie):
+    try:
+        response = _post_meoo(session, POINTS_INFO_PATH, cookie, {})
+        if response.status_code < 200 or response.status_code >= 300:
+            return None
+        payload = response.json()
+        if isinstance(payload, dict) and payload.get("success") is False:
+            return None
+        return _points_balance_of(payload)
+    except Exception:
+        return None
+
+
+def _redeem_codes(session, cookie):
+    raw = str(os.environ.get("MEOO_REDEEM_CODES", "") or "").strip()
+    if not raw:
+        return ""
+    codes = [part.strip() for part in re.split(r"[\s,，;；]+", raw) if part.strip()]
+    if not codes:
+        return ""
+    ok_codes = []
+    failed_codes = []
+    for code in codes:
+        try:
+            response = _post_meoo(
+                session, REDEEM_EXECUTE_PATH, cookie, {"exchangeCode": code}
+            )
+            payload = response.json()
+            if 200 <= response.status_code < 300 and (
+                not isinstance(payload, dict) or payload.get("success") is not False
+            ):
+                ok_codes.append(code)
+            else:
+                failed_codes.append(code)
+        except Exception:
+            failed_codes.append(code)
+    parts = []
+    if ok_codes:
+        parts.append("兑换码成功 %d 个" % len(ok_codes))
+    if failed_codes:
+        parts.append("兑换码失败 %d 个" % len(failed_codes))
+    return ("；" + "，".join(parts)) if parts else ""
 
 
 def make_session() -> requests.Session:
@@ -274,6 +351,8 @@ def _request_result(
     prefix = "状态查询触发领取" if mode == "status" else "每日登录"
 
     if granted:
+        if balance_after is None:
+            balance_after = _read_points_balance(session, cookie)
         parts = ["%s成功" % prefix]
         if amount is not None:
             parts.append("+%s" % amount)
@@ -284,7 +363,7 @@ def _request_result(
             mode,
             "GRANTED",
             True,
-            "，".join(parts),
+            "，".join(parts) + _redeem_codes(session, cookie),
             http_status=status,
             granted=True,
             amount=amount,
@@ -293,6 +372,8 @@ def _request_result(
         )
 
     if skip_reason == ALREADY_GRANTED:
+        if balance_after is None:
+            balance_after = _read_points_balance(session, cookie)
         message = "%s：今日已领取" % prefix
         if balance_after is not None:
             message += "，余额 %s" % balance_after
@@ -301,7 +382,7 @@ def _request_result(
             mode,
             "ALREADY_GRANTED",
             True,
-            message,
+            message + _redeem_codes(session, cookie),
             http_status=status,
             balance_after=balance_after,
             skip_reason=skip_reason,

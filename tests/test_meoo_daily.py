@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -97,6 +98,57 @@ class MeooDailyTests(unittest.TestCase):
             kwargs["headers"]["Cookie"],
         )
         self.assertFalse(kwargs["allow_redirects"])
+
+    def test_points_readback_and_redeem_codes(self):
+        old = os.environ.get("MEOO_REDEEM_CODES")
+        os.environ["MEOO_REDEEM_CODES"] = "CODE1,CODE2"
+        try:
+            factory = SessionFactory(
+                [
+                    [
+                        FakeResponse(
+                            payload={
+                                "success": True,
+                                "data": {
+                                    "dailyLoginGranted": True,
+                                    "dailyLoginGrantAmount": 500,
+                                },
+                            }
+                        ),
+                        FakeResponse(
+                            payload={
+                                "success": True,
+                                "data": {
+                                    "userPointInfo": {
+                                        "account": {"availableBalance": 1234}
+                                    }
+                                },
+                            }
+                        ),
+                        FakeResponse(payload={"success": True, "data": {}}),
+                        FakeResponse(payload={"success": False, "error": {"code": "BAD"}}),
+                    ]
+                ]
+            )
+            result = meoo_daily.check_account(
+                {"note": "主号", "cookie": "sessionid=secret"},
+                session_factory=factory,
+            )
+        finally:
+            if old is None:
+                os.environ.pop("MEOO_REDEEM_CODES", None)
+            else:
+                os.environ["MEOO_REDEEM_CODES"] = old
+
+        self.assertEqual("GRANTED", result["result"])
+        self.assertEqual(1234, result["balance_after"])
+        self.assertIn("余额 1234", result["message"])
+        self.assertIn("兑换码成功 1 个", result["message"])
+        self.assertIn("兑换码失败 1 个", result["message"])
+        calls = factory.sessions[0].calls
+        self.assertEqual(4, len(calls))
+        self.assertTrue(calls[1][0].endswith(meoo_daily.POINTS_INFO_PATH))
+        self.assertTrue(calls[2][0].endswith(meoo_daily.REDEEM_EXECUTE_PATH))
 
     def test_already_granted_is_distinct_success(self):
         factory = SessionFactory(
